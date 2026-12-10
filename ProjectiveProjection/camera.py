@@ -4,13 +4,13 @@ The label is a plane at z = 0 (world units: mm, x right, y down, camera above th
 the -z side). A camera at distance d, tilted away from the label normal, looks at a point on
 the label. A label pixel maps to the photo by the homography H = K [r1 r2 t] S.
 
-Reads the label generator's output (master_dataset_labels.json + final_output_labels/) and
-writes several camera views per label plus one JSON with the warped OCR boxes. Views include
-realism effects (effects.py) and, usually, an insect pin and a beetle body above the label
-(occluders.py), sometimes with other labels stacked on the pin:
+Reads label PNGs from a folder (e.g. final_output_labels/) and writes several camera views
+per image with a beetle occluder. No labels JSON is required: beetle placement is chosen from
+a small set of preset templates over the lettering area. An optional --labels JSON is still
+accepted if word boxes are available for previews.
 
-    python -m ProjectiveProjection.camera --views 3
-    python -m ProjectiveProjection.camera --no-effects --pin-prob 0     # clean geometry only
+    python -m ProjectiveProjection.camera --images final_output_labels --views 3
+    python -m ProjectiveProjection.camera --no-effects --beetle-prob 0   # clean geometry only
 """
 
 import argparse
@@ -30,6 +30,11 @@ from ProjectiveProjection.occluders import (NEAR_MM, beetle_shadow, draw_beetle,
                                             label_shadow, pin_shadow, plane_homography, printed_label,
                                             project_points, sample_beetle, sample_pin, sample_stack)
 from ProjectiveProjection.sleeve import composite_sleeve, sample_sleeve
+
+
+def list_label_images(images_dir):
+    """Top-level label PNGs only (skips preview/ and ids/ subfolders)."""
+    return sorted(p.name for p in Path(images_dir).glob("*.png"))
 
 
 @dataclass
@@ -331,21 +336,43 @@ def _seed(*parts):
     return int(hashlib.sha1("|".join(map(str, parts)).encode()).hexdigest()[:8], 16)
 
 
-def project_dataset(labels_json, images_dir, out_dir, views=3, seed=0, label_width_mm=22.0,
+def beetle_tilt_for(beetle, beetle_tilt=(52.0, 72.0), beetle_tilt_full=None):
+    """Tilt ladder (lo, hi) for a beetle view.
+
+    Full-cover presets used to take a steeper range; with the raised clearance they share the
+    same `beetle_tilt` ladder. `beetle_tilt_full` is kept as an optional override.
+    """
+    if beetle is not None and getattr(beetle, "full_cover", False) and beetle_tilt_full is not None:
+        return beetle_tilt_full
+    return beetle_tilt
+
+
+def project_dataset(images_dir, out_dir, labels_json=None, views=3, seed=0, label_width_mm=22.0,
                     image_size=(1024, 768), effects=True, pin_prob=0.0, save_masks=False, stack_prob=0.0,
                     max_stack=3, sleeve_prob=0.0, distortion=1.0, beetle_prob=0.7,
-                    beetle_tilt=(52.0, 72.0)):
-    """Project every label in master_dataset_labels.json; writes images + projected_dataset_labels.json.
+                    beetle_tilt=(52.0, 72.0), beetle_tilt_full=None):
+    """Project every label PNG in images_dir; writes view images (no metadata JSON).
 
-    Pin, stacked labels and plastic sleeve are off by default. With probability beetle_prob a
-    view gets a beetle body above the label. Beetle views are spread across a ladder of oblique
-    tilts in `beetle_tilt` (a few degrees apart per view), looking across the body so text peeks
-    out from under it. With effects on, lens distortion is scaled by `distortion` (0 = pinhole).
+    By default scans top-level `*.png` in images_dir (skips preview/ids). If `labels_json` is
+    given, that file's image_file list and word boxes are used instead (optional).
+
+    Pin, stacked labels and plastic sleeve are off by default. Beetle placement is chosen from
+    preset templates over the lettering area. Beetle views use a ladder of oblique tilts in
+    `beetle_tilt` (optional `beetle_tilt_full` override for full-cover templates). Returns the
+    number of view images written.
     """
-    entries = json.loads(Path(labels_json).read_text())
     images_dir, out_dir = Path(images_dir), Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    dataset, previews = [], []
+
+    by_file = {}
+    if labels_json is not None and Path(labels_json).is_file():
+        for entry in json.loads(Path(labels_json).read_text()):
+            by_file[entry["image_file"]] = entry
+        image_files = list(by_file.keys())
+    else:
+        image_files = list_label_images(images_dir)
+
+    written, previews = 0, []
     face_cache = {}
 
     def faces_for(stack):
@@ -354,17 +381,19 @@ def project_dataset(labels_json, images_dir, out_dir, views=3, seed=0, label_wid
                 face_cache[s.source] = cv2.imread(str(images_dir / s.source), cv2.IMREAD_COLOR)
         return face_cache
 
-    for entry in entries:
-        image = cv2.imread(str(images_dir / entry["image_file"]), cv2.IMREAD_COLOR)
+    for image_file in image_files:
+        image = cv2.imread(str(images_dir / image_file), cv2.IMREAD_COLOR)
         if image is None:
-            print(f"  skip {entry['image_file']}: image not found in {images_dir}")
+            print(f"  skip {image_file}: image not found in {images_dir}")
             continue
+        entry = by_file.get(image_file, {})
         h, w = image.shape[:2]
-        regions = [{"text": wd["text"], "quad": box_to_quad(wd["box"])} for wd in entry["words"]]
+        words = entry.get("words") or []
+        regions = [{"text": wd["text"], "quad": box_to_quad(wd["box"])} for wd in words]
         label_mm = (label_width_mm, label_width_mm * h / w)
-        stem = Path(entry["image_file"]).stem
+        stem = Path(image_file).stem
         for k in range(views):
-            vseed = _seed(seed, entry["image_file"], k)
+            vseed = _seed(seed, image_file, k)
             rng = random.Random(vseed)
             for _ in range(20):
                 cam = sample_camera(rng, label_mm, image_size)
@@ -375,11 +404,12 @@ def project_dataset(labels_json, images_dir, out_dir, views=3, seed=0, label_wid
             beetle = sample_beetle(nrng, label_mm, pin) if nrng.uniform() < beetle_prob else None
             # ~40% of views (and every other beetle view) zoom in for a clear close-up of the name.
             zoom = (k % 2 == 0) or nrng.uniform() < 0.25
-            fill = (0.82, 0.98) if zoom else (0.45, 0.7)
+            # Zoomed beetle shots fill nearly the full frame (closer camera → more of the name readable).
+            fill = (0.95, 1.15) if zoom else (0.45, 0.7)
             # Spread beetle views across several oblique tilts a few degrees apart, looking across
             # the body so text that is hidden top-down peeks out from under it.
             if beetle is not None:
-                lo, hi = beetle_tilt
+                lo, hi = beetle_tilt_for(beetle, beetle_tilt, beetle_tilt_full)
                 target = lo + (hi - lo) * ((k + 0.5) / max(views, 1))
                 # Zoomed clear shots: a bit less extreme tilt so the handwriting stays readable.
                 if zoom:
@@ -400,7 +430,7 @@ def project_dataset(labels_json, images_dir, out_dir, views=3, seed=0, label_wid
             stack = []
             if pin is not None and stack_prob > 0 and nrng.uniform() < stack_prob:
                 camera_height = -cam.pose()[2][2]
-                others = [e["image_file"] for e in entries if e["image_file"] != entry["image_file"]]
+                others = [f for f in image_files if f != image_file]
                 stack = sample_stack(nrng, pin, label_mm, others, max_above_mm=0.6 * camera_height,
                                      max_labels=max_stack)
             sleeve = sample_sleeve(nrng, label_mm, cam) if effects and nrng.uniform() < sleeve_prob else None
@@ -410,21 +440,18 @@ def project_dataset(labels_json, images_dir, out_dir, views=3, seed=0, label_wid
                                                         beetle=beetle)
             name = f"{stem}_v{k}.png"
             cv2.imwrite(str(out_dir / name), photo)
+            written += 1
             if save_masks:
-                info["occlusion_mask"] = f"{stem}_v{k}_occlusion.png"
-                cv2.imwrite(str(out_dir / info["occlusion_mask"]), occluded.astype(np.uint8) * 255)
-            dataset.append({"image_file": name, "source_image": entry["image_file"],
-                            "ground_truth": entry["ground_truth"], "seed": vseed, "words": warped, **info})
+                cv2.imwrite(str(out_dir / f"{stem}_v{k}_occlusion.png"), occluded.astype(np.uint8) * 255)
             if len(previews) < 12:
                 previews.append(_preview(photo, warped, info))
 
-    (out_dir / "projected_dataset_labels.json").write_text(json.dumps(dataset, indent=2))
     if len(previews) >= 3:
         n = len(previews) // 3 * 3
         cv2.imwrite(str(out_dir / "preview_sheet.png"),
                     np.vstack([np.hstack(previews[i:i + 3]) for i in range(0, n, 3)]))
-    print(f"[project] {len(dataset)} views of {len(entries)} labels -> {out_dir}")
-    return dataset
+    print(f"[project] {written} views of {len(image_files)} labels -> {out_dir}")
+    return written
 
 
 def _preview(photo, regions, info, width=420):
@@ -450,8 +477,10 @@ def _preview(photo, regions, info, width=420):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--labels", type=Path, default=Path("master_dataset_labels.json"))
-    p.add_argument("--images", type=Path, default=Path("final_output_labels"))
+    p.add_argument("--images", type=Path, default=Path("final_output_labels"),
+                   help="folder of label PNGs (top-level only; preview/ids subfolders are skipped)")
+    p.add_argument("--labels", type=Path, default=None,
+                   help="optional master_dataset_labels.json (word boxes for previews); not required")
     p.add_argument("--out", type=Path, default=Path("projected_output_labels"))
     p.add_argument("--views", type=int, default=3)
     p.add_argument("--seed", type=int, default=0)
@@ -472,7 +501,8 @@ def main(argv=None):
     p.add_argument("--beetle-prob", type=float, default=0.7,
                    help="chance that a view has a beetle body above the label")
     a = p.parse_args(argv)
-    project_dataset(a.labels, a.images, a.out, a.views, a.seed, a.label_width_mm, tuple(a.image_size),
+    project_dataset(a.images, a.out, labels_json=a.labels, views=a.views, seed=a.seed,
+                    label_width_mm=a.label_width_mm, image_size=tuple(a.image_size),
                     effects=not a.no_effects, pin_prob=a.pin_prob, save_masks=a.save_masks,
                     stack_prob=a.stack_prob, max_stack=a.max_stack, sleeve_prob=a.sleeve_prob,
                     distortion=a.distortion, beetle_prob=a.beetle_prob)

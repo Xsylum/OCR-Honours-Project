@@ -52,20 +52,11 @@ def word_boxes(image, words):
 
 
 def to_jpeg(out_dir, quality=90):
-    """Convert the projected PNGs to JPEG and point the JSON at them."""
-    meta_path = out_dir / "projected_dataset_labels.json"
-    meta = json.loads(meta_path.read_text())
-    for view in meta:
-        png = out_dir / view["image_file"]
-        jpg = png.with_suffix(".jpg")
-        cv2.imwrite(str(jpg), cv2.imread(str(png)), [cv2.IMWRITE_JPEG_QUALITY, quality])
+    """Convert the projected PNGs (and preview sheet) to JPEG."""
+    out_dir = Path(out_dir)
+    for png in list(out_dir.glob("*.png")):
+        cv2.imwrite(str(png.with_suffix(".jpg")), cv2.imread(str(png)), [cv2.IMWRITE_JPEG_QUALITY, quality])
         png.unlink()
-        view["image_file"] = jpg.name
-    meta_path.write_text(json.dumps(meta, indent=2))
-    sheet = out_dir / "preview_sheet.png"
-    if sheet.exists():
-        cv2.imwrite(str(sheet.with_suffix(".jpg")), cv2.imread(str(sheet)), [cv2.IMWRITE_JPEG_QUALITY, quality])
-        sheet.unlink()
 
 
 def long_names(views=5):
@@ -79,16 +70,20 @@ def long_names(views=5):
     labels_json.write_text(json.dumps(entries, indent=2))
     out = HERE / "long_names" / "projected"
     shutil.rmtree(out, ignore_errors=True)
-    project_dataset(labels_json, inputs, out, views=views, seed=1, beetle_prob=1.0, pin_prob=0.0,
-                    sleeve_prob=0.0)
+    project_dataset(inputs, out, labels_json=labels_json, views=views, seed=1, beetle_prob=1.0,
+                    pin_prob=0.0, sleeve_prob=0.0)
     to_jpeg(out)
     return entries
 
 
 def sample_labels():
+    """Small demo set: prefer the backed-up 10 samples so we don't project all 6k bulk labels."""
     out = HERE / "sample_labels"
     shutil.rmtree(out, ignore_errors=True)
-    project_dataset(ROOT / "master_dataset_labels.json", ROOT / "final_output_labels", out, views=1, seed=0)
+    backup = ROOT / "final_output_labels_samples_backup"
+    images = backup if backup.exists() and any(backup.glob("*.png")) else ROOT / "final_output_labels"
+    labels = backup / "master_dataset_labels.json"
+    project_dataset(images, out, labels_json=labels if labels.is_file() else None, views=1, seed=0)
     to_jpeg(out)
 
 

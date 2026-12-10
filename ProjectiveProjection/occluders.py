@@ -244,6 +244,8 @@ class BeetleBody:
     yaw_deg: float = 0.0  # rotation about the label normal
     pitch_deg: float = 0.0  # slight nose-up / nose-down
     color_bgr: tuple = (35, 50, 70)
+    template_name: str = ""
+    full_cover: bool = False  # True when the preset fully blankets the label top-down
 
     @property
     def rotation(self):
@@ -280,51 +282,61 @@ class BeetleBody:
         return {"type": "beetle", **{k: (list(v) if isinstance(v, tuple) else v) for k, v in asdict(self).items()}}
 
 
-def sample_beetle(rng, label_mm, pin=None, cover=(0.12, 0.95)):
-    """Random beetle above the label whose top-down footprint covers `cover` of the label area.
+# Fixed placements aimed at the lettering band of a typical binomial label.
+# u/v are centre offsets as fractions of label width/height (0,0 = label centre).
+# full_cover: beetle blankets the lettering from above — those views use a steeper tilt ladder.
+BEETLE_TEMPLATES = (
+    {"name": "center_along", "cover": 0.45, "u": 0.0, "v": 0.0, "yaw": 0.0, "full_cover": False},
+    {"name": "center_across", "cover": 0.45, "u": 0.0, "v": 0.0, "yaw": 90.0, "full_cover": False},
+    {"name": "left_along", "cover": 0.35, "u": -0.22, "v": 0.0, "yaw": 0.0, "full_cover": False},
+    {"name": "right_along", "cover": 0.35, "u": 0.22, "v": 0.0, "yaw": 0.0, "full_cover": False},
+    {"name": "large_center", "cover": 0.75, "u": 0.0, "v": 0.0, "yaw": 0.0, "full_cover": True},
+    {"name": "large_across", "cover": 0.70, "u": 0.0, "v": 0.0, "yaw": 90.0, "full_cover": True},
+    {"name": "small_left", "cover": 0.18, "u": -0.28, "v": 0.0, "yaw": 0.0, "full_cover": False},
+    {"name": "small_right_across", "cover": 0.18, "u": 0.28, "v": 0.0, "yaw": 90.0, "full_cover": False},
+)
 
-    Sizes range from a small oval on one part of the name up to nearly the whole label. The
-    centre is placed somewhere on the label (small beetles wander more; large ones stay
-    nearer the middle). Anchored near the pin when one is present. Extends the pin so its
-    head sits above the body.
+
+def sample_beetle(rng, label_mm, pin=None, cover=None, template=None):
+    """Place a beetle from a preset template (randomly chosen unless `template` is given).
+
+    Templates cover the lettering area in a handful of fixed ways (centre / left / right,
+    along or across the name, small or large). Slight size jitter keeps views from looking
+    identical. Anchored near the pin when one is present.
     """
     W, H = label_mm
-    # Mix of small / medium / label-sized so the dataset isn't one repeated oval.
-    pick = float(rng.uniform())
-    if cover == (0.12, 0.95):
-        if pick < 0.35:
-            frac = float(rng.uniform(0.12, 0.28))  # small
-        elif pick < 0.70:
-            frac = float(rng.uniform(0.30, 0.55))  # medium
-        else:
-            frac = float(rng.uniform(0.70, 0.95))  # nearly as big as the label
-    else:
+    tmpl = template if template is not None else BEETLE_TEMPLATES[int(rng.integers(0, len(BEETLE_TEMPLATES)))]
+    if isinstance(tmpl, str):
+        tmpl = next(t for t in BEETLE_TEMPLATES if t["name"] == tmpl)
+    if isinstance(cover, tuple):
         frac = float(rng.uniform(*cover))
-    # Scale the inscribed ellipse (π/4 of the rectangle); stretch axes a bit for shape variety.
-    scale = float(np.sqrt(frac / (np.pi / 4)))
-    a = 0.5 * W * scale * float(rng.uniform(0.85, 1.15))
-    b = 0.5 * H * scale * float(rng.uniform(0.85, 1.15))
-    c = float(rng.uniform(0.6, 1.4))
-    # Above the paper so an oblique camera can look under the body and read the label.
-    gap = float(rng.uniform(2.0, 3.5))
-    # How far the centre can wander while keeping most of the oval over the label.
-    max_ox = max(0.02 * W, 0.5 * W - 0.35 * a)
-    max_oy = max(0.02 * H, 0.5 * H - 0.35 * b)
-    if pin is not None:
-        cx = float(np.clip(pin.pierce_mm[0] + rng.uniform(-max_ox, max_ox) * 0.5, -max_ox, max_ox))
-        cy = float(np.clip(pin.pierce_mm[1] + rng.uniform(-max_oy, max_oy) * 0.5, -max_oy, max_oy))
+    elif cover is not None:
+        frac = float(cover)
     else:
-        cx = float(rng.uniform(-max_ox, max_ox))
-        cy = float(rng.uniform(-max_oy, max_oy))
-    centre_z = -(c + gap)
-    # Flat on the label plane (no pitch). About half the time the long axis runs along the
-    # name; the other half it's turned 90° so the oval sits across the label instead.
-    yaw = 0.0 if rng.uniform() < 0.5 else float(rng.choice([90.0, -90.0]))
-    beetle = BeetleBody(centre_mm=(float(cx), float(cy), float(centre_z)),
+        frac = float(tmpl["cover"])
+    # Scale the inscribed ellipse (π/4 of the rectangle); light jitter so presets aren't identical.
+    scale = float(np.sqrt(frac / (np.pi / 4)))
+    a = 0.5 * W * scale * float(rng.uniform(0.92, 1.08))
+    b = 0.5 * H * scale * float(rng.uniform(0.92, 1.08))
+    c = float(rng.uniform(0.6, 1.4))
+    # Clearance under the body: high enough that steep oblique views see lettering, not just belly.
+    gap = float(rng.uniform(5.0, 8.0))
+    cx = float(tmpl["u"] * W) + float(rng.uniform(-0.02, 0.02) * W)
+    cy = float(tmpl["v"] * H) + float(rng.uniform(-0.02, 0.02) * H)
+    if pin is not None:
+        # Nudge toward the pin but keep the template's lettering coverage intent.
+        cx = 0.6 * cx + 0.4 * pin.pierce_mm[0]
+        cy = 0.6 * cy + 0.4 * pin.pierce_mm[1]
+    yaw = float(tmpl["yaw"])
+    if abs(yaw) == 90.0 and rng.uniform() < 0.5:
+        yaw = -yaw
+    beetle = BeetleBody(centre_mm=(float(cx), float(cy), float(-(c + gap))),
                         radii_mm=(float(a), float(b), float(c)),
                         yaw_deg=yaw,
                         pitch_deg=0.0,
-                        color_bgr=tuple(int(v) for v in rng.integers([20, 30, 40], [55, 80, 110])))
+                        color_bgr=tuple(int(v) for v in rng.integers([20, 30, 40], [55, 80, 110])),
+                        template_name=str(tmpl["name"]),
+                        full_cover=bool(tmpl.get("full_cover", False)))
     if pin is not None:
         pin.length_mm = max(pin.length_mm, -beetle.top_z() + float(rng.uniform(1.5, 4.0)))
     return beetle

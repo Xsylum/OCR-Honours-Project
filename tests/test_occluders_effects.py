@@ -3,7 +3,8 @@ import numpy as np
 
 from ProjectiveProjection.camera import Camera, box_to_quad, project_label, render_view
 from ProjectiveProjection.lens import Lens
-from ProjectiveProjection.occluders import BeetleBody, Pin, StackedLabel, sample_beetle, sample_stack
+from ProjectiveProjection.occluders import (BEETLE_TEMPLATES, BeetleBody, Pin, StackedLabel, sample_beetle,
+                                            sample_stack)
 from ProjectiveProjection.sleeve import Sleeve
 
 LABEL = np.full((100, 400, 3), 240, np.uint8)
@@ -151,7 +152,7 @@ def test_oblique_view_sees_under_the_beetle():
     assert top_regions[0]["occluded_fraction"] > side_regions[0]["occluded_fraction"] + 0.08
 
 
-def test_sample_beetle_varies_size_and_position():
+def test_sample_beetle_picks_preset_templates():
     rng = np.random.default_rng(2)
     label_mm = (22.0, 5.5)
     fracs, centres, yaws = [], [], []
@@ -160,12 +161,30 @@ def test_sample_beetle_varies_size_and_position():
         a, b, _ = beetle.radii_mm
         fracs.append(np.pi * a * b / (label_mm[0] * label_mm[1]))
         centres.append(beetle.centre_mm[:2])
-        yaws.append(beetle.yaw_deg)
-        assert beetle.bottom_z() < -1.5  # high enough that oblique views can look under
-        assert beetle.pitch_deg == 0.0  # always parallel to the label plane
-    assert min(fracs) < 0.30 and max(fracs) > 0.70  # both small and label-sized show up
-    assert np.ptp(centres, axis=0).min() > 1.0  # centres land on different parts of the label
-    assert 0.0 in yaws and any(abs(y) == 90.0 for y in yaws)  # along-name and across-name
+        yaws.append(abs(beetle.yaw_deg))
+        assert beetle.bottom_z() < -4.0  # raised clearance for look-under
+        assert beetle.pitch_deg == 0.0
+    assert min(fracs) < 0.30 and max(fracs) > 0.60  # templates span small → large
+    xs = np.array([c[0] for c in centres])
+    assert np.ptp(xs) > 5.0  # left / centre / right presets along the name
+    assert 0.0 in yaws and 90.0 in yaws
+    # Named template still works.
+    fixed = sample_beetle(rng, label_mm, template="left_along")
+    assert abs(fixed.centre_mm[0] - BEETLE_TEMPLATES[2]["u"] * label_mm[0]) < 1.0
+    assert fixed.full_cover is False and fixed.template_name == "left_along"
+    large = sample_beetle(rng, label_mm, template="large_center")
+    assert large.full_cover is True and large.template_name == "large_center"
+
+
+def test_full_cover_beetle_shares_default_tilt_ladder():
+    from ProjectiveProjection.camera import beetle_tilt_for
+    partial = sample_beetle(np.random.default_rng(0), (22.0, 5.5), template="center_along")
+    full = sample_beetle(np.random.default_rng(0), (22.0, 5.5), template="large_center")
+    assert beetle_tilt_for(partial) == (52.0, 72.0)
+    assert beetle_tilt_for(full) == (52.0, 72.0)
+    # Optional override still works when explicitly passed.
+    assert beetle_tilt_for(full, beetle_tilt_full=(64.0, 82.0)) == (64.0, 82.0)
+
 
 
 def test_fogged_sleeve_blurs_the_text():

@@ -6,10 +6,15 @@ Simulates photographing a finished label with a real camera from different dista
 python -m ProjectiveProjection.camera --views 3
 ```
 
-Input (from `label_generation_pipeline.py`): `master_dataset_labels.json` and the images in `final_output_labels/`.
-Output: `projected_output_labels/label_<n>_v<k>.png`, one `projected_dataset_labels.json` with the warped boxes, and `preview_sheet.png` with the boxes drawn on the first views.
+Input: label PNGs in `final_output_labels/` (top-level only). A labels JSON is **optional** — beetle
+placement uses preset templates over the lettering area, so the bulk set can be projected without
+word boxes. Output: `projected_output_labels/label_<n>_v<k>.png` and `preview_sheet.png` (no metadata JSON).
 
-Options: `--labels`, `--images`, `--out`, `--views`, `--seed`, `--label-width-mm` (default 22), `--image-size` (default 1024 768), `--pin-prob` (default 0, off), `--stack-prob` (default 0, off), `--max-stack` (default 3), `--sleeve-prob` (default 0, off), `--beetle-prob` (default 0.7), `--distortion` (default 1), `--no-effects`, `--save-masks`.
+```
+python -m ProjectiveProjection.camera --images final_output_labels --views 3 --beetle-prob 1
+```
+
+Options: `--images`, `--out`, `--views`, `--seed`, `--labels` (optional), `--label-width-mm` (default 22), `--image-size` (default 1024 768), `--pin-prob` (default 0, off), `--stack-prob` (default 0, off), `--max-stack` (default 3), `--sleeve-prob` (default 0, off), `--beetle-prob` (default 0.7), `--distortion` (default 1), `--no-effects`, `--save-masks`.
 
 For clean geometry only: `--no-effects --beetle-prob 0`.
 
@@ -56,9 +61,9 @@ Stacked labels appear in `occluders` with `type: "stacked_label"`.
 
 With probability `--beetle-prob` (default 0.7), a view gets an ellipsoid standing in for the pinned insect, floating about 2-3.5 mm above the paper:
 
-- Size varies a lot: about a third of views get a small oval, a third a medium one, and a third nearly as big as the label. Small ovals are placed on different parts of the name; large ones stay nearer the centre.
+- Placement is chosen from a small set of **preset templates** aimed at the lettering band (centre / left / right, along or across the name, small or large), then lightly jittered.
 - Anchored near the pin when one is present (optional; pin is off by default).
-- Kept **parallel to the label plane** (no pitch). About half the time the long axis runs along the name; the other half it's turned ±90° so the oval sits across the label and covers the handwriting differently. Only the camera is oblique. Beetle views are spread across a ladder of steep tilts from about 52° to 72° (a few degrees apart per view, ±2° jitter), looking across the body so the handwriting peeks out from under it. About half the views also zoom in close (label filling most of the frame) for clearer shots of the name.
+- Kept **parallel to the label plane** (no pitch). Templates include both along-name and ±90° across-name orientations. Beetle views use a ladder of steep tilts from about 52° to 72°, looking across the body so the handwriting peeks out from under it. About half the views also zoom in close.
 - Casts a soft shadow on the label from the view's light direction.
 - Appears in `occluders` with `type: "beetle"`, and its pixels count toward each box's `occluded_fraction`.
 
