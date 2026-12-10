@@ -4,8 +4,8 @@ import random
 import cv2
 import numpy as np
 
-from ProjectiveProjection.camera import (Camera, box_to_quad, homography, label_to_world, project_dataset,
-                                         project_label, sample_camera)
+from ProjectiveProjection.camera import (Camera, box_to_quad, homography, label_to_world, list_label_images,
+                                         project_dataset, project_label, sample_camera)
 
 
 def test_fronto_parallel_camera_is_a_centred_similarity():
@@ -39,14 +39,27 @@ def test_quads_follow_the_pixels():
         assert warped[0]["visible_fraction"] == 1.0
 
 
-def test_reads_label_generator_format(tmp_path):
+def test_project_dataset_scans_pngs_without_labels_json(tmp_path):
+    img = np.full((120, 500, 3), 240, np.uint8)
+    cv2.imwrite(str(tmp_path / "label_0_Foo_bar_w21.png"), img)
+    cv2.imwrite(str(tmp_path / "label_1_Baz_qux_w36.png"), img)
+    (tmp_path / "preview").mkdir()
+    cv2.imwrite(str(tmp_path / "preview" / "ignored.png"), img)  # subfolder must be skipped
+    out = tmp_path / "out"
+    n = project_dataset(tmp_path, out, views=2, beetle_prob=1.0, pin_prob=0.0, sleeve_prob=0.0)
+    assert n == 4
+    assert list_label_images(tmp_path) == ["label_0_Foo_bar_w21.png", "label_1_Baz_qux_w36.png"]
+    assert (out / "label_0_Foo_bar_w21_v0.png").exists()
+    assert (out / "label_1_Baz_qux_w36_v1.png").exists()
+    assert not (out / "projected_dataset_labels.json").exists()
+
+
+def test_project_dataset_still_accepts_optional_labels_json(tmp_path):
     img = np.full((120, 500, 3), 240, np.uint8)
     cv2.imwrite(str(tmp_path / "label_0.png"), img)
     master = [{"image_file": "label_0.png", "ground_truth": "Carabus auratus",
                "words": [{"text": "Cara", "box": [40, 40, 100, 50]}, {"text": "bus", "box": [150, 40, 80, 50]}]}]
     (tmp_path / "master.json").write_text(json.dumps(master))
-    out = project_dataset(tmp_path / "master.json", tmp_path, tmp_path / "out", views=2)
-    assert [v["image_file"] for v in out] == ["label_0_v0.png", "label_0_v1.png"]
-    assert [w["text"] for w in out[0]["words"]] == ["Cara", "bus"]
-    saved = json.loads((tmp_path / "out" / "projected_dataset_labels.json").read_text())
-    assert len(saved) == 2 and (tmp_path / "out" / "label_0_v1.png").exists()
+    n = project_dataset(tmp_path, tmp_path / "out", labels_json=tmp_path / "master.json", views=2)
+    assert n == 2 and (tmp_path / "out" / "label_0_v1.png").exists()
+    assert not (tmp_path / "out" / "projected_dataset_labels.json").exists()
