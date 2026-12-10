@@ -1,4 +1,5 @@
 import os
+import sys
 import torch
 import torch.nn as nn
 import numpy as np
@@ -262,7 +263,7 @@ class Diffusion:
             x = (x * 255).type(torch.uint8)
         return x
 
-    def sampling(self, model, vae, n, x_text, labels, args, style_extractor, noise_scheduler, mix_rate=None, cfg_scale=3, transform=None, character_classes=None, tokenizer=None, text_encoder=None, run_idx=None):
+    def sampling(self, model, vae, n, x_text, labels, args, style_extractor, noise_scheduler, mix_rate=None, cfg_scale=3, transform=None, character_classes=None, tokenizer=None, text_encoder=None, run_idx=None, style_cache = None):
         model.eval()
         tensor_list = []
         
@@ -271,7 +272,12 @@ class Diffusion:
             text_features = x_text #[x_text]*n
             #print('text features', text_features.shape)
             text_features = tokenizer(text_features, padding="max_length", truncation=True, return_tensors="pt", max_length=40).to(args.device)
-            if args.img_feat == True:
+            cor_im = False
+            if args.img_feat == True and style_cache is not None and int(labels[0]) in style_cache:
+                one_imgs, one_feats = style_cache[int(labels[0])]
+                style_images = one_imgs.repeat(n, *([1] * (one_imgs.dim() - 1)))
+                style_features = one_feats.repeat(n, *([1] * (one_feats.dim() - 1)))
+            elif args.img_feat == True:
                 #pick random image according to specific style
                 with open('./writers_dict_train.json', 'r') as f:
                     
@@ -400,6 +406,8 @@ class Diffusion:
                     #save style images
                     style_images = style_images.reshape(-1, 3, 64, 256)
                     style_features = style_extractor(style_images).to(args.device)
+                    if style_cache is not None and n == 1:
+                        style_cache[int(labels[0])] = (style_images.clone(), style_features.clone())
                     # style_features = torch.stack(style_featur, dim=0) #We get [320, 5, 2048]
                     #print('style features', style_features.shape)
                     #style_features = style_features.reshape(n, -1).to(args.device)
@@ -433,7 +441,6 @@ class Diffusion:
                     prev_noisy_sample = noise_scheduler.step(noisy_residual, time, x).prev_sample
                     x = prev_noisy_sample
 
-            
         model.train()
         if args.latent==True:
             latents = 1 / 0.18215 * x
@@ -592,6 +599,7 @@ def main():
     parser.add_argument('--text', type=str, default='text word', help='words to generate, separated by spaces')
     parser.add_argument('--style_id', type=int, default=12, help='writer/style index, 0-338')
     parser.add_argument('--style_seed', type=int, default=0, help='picks which 5 reference words define the style')
+    parser.add_argument('--serve', action='store_true', help='stay alive and answer JSON requests on stdin')
     args = parser.parse_args()
     random.seed(args.style_seed)
     
@@ -750,6 +758,37 @@ def main():
             )
         )
         ema_model.eval()
+
+        if args.serve:
+            style_cache = {}
+            def _gen(text, writer, n):
+                labels = torch.tensor([writer] * n).long().to(args.device)
+                kw = dict(args=args, style_extractor=feature_extractor, noise_scheduler=ddim, transform=transform,
+                          character_classes=None, tokenizer=tokenizer, text_encoder=text_encoder, run_idx=None,
+                          style_cache=style_cache)
+                if writer not in style_cache:                      # warm-up: picks and caches this writer's 5 references
+                    random.seed(args.style_seed)
+                    diffusion.sampling(ema_model, vae, n=1, x_text=text, labels=labels[:1], **kw)
+                return diffusion.sampling(ema_model, vae, n=n, x_text=[text] * n, labels=labels, **kw)
+
+            print("@@READY@@", flush=True)
+            while True:
+                line = sys.stdin.readline()
+                if not line:
+                    break
+                req = json.loads(line)
+                try:
+                    imgs = _gen(req["text"], int(req["writer"]), int(req["n"]))
+                    os.makedirs(req["out_dir"], exist_ok=True)
+                    files = []
+                    for k in range(imgs.shape[0]):
+                        p = os.path.join(req["out_dir"], f"{req['tag']}_{k}.png")
+                        save_single_images(imgs[k:k + 1], p, args)
+                        files.append(p)
+                    print("@@RESULT@@ " + json.dumps({"files": files}), flush=True)
+                except Exception as e:
+                    print("@@RESULT@@ " + json.dumps({"error": str(e)}), flush=True)
+            return
         
         if args.sampling_mode == 'single_sampling':
             for x_text in args.text.split():

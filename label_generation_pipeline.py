@@ -16,7 +16,7 @@ OUTPUT_DIR = "./final_output_labels"
 PREVIEW_DIR = os.path.join(OUTPUT_DIR, "preview")
 CAPTION_HEIGHT = 36
 LABELS_PER_NAME = 2
-NUM_NAMES = 20      # raise for the real run
+NUM_NAMES = 4000      # raise for the real run
 IDS_DIR = os.path.join(OUTPUT_DIR, "ids")
 
 def group_into_words(name, syllable_boxes):
@@ -81,7 +81,7 @@ def write_id_mask(path, size, items):
 def run_dataset_pipeline(shard=0, n_shards=1):
     print(f"Starting dataset generation (shard {shard}/{n_shards})")
     names = get_names_list(limit=None)
-    random.Random(0).shuffle(names)              # same order in every shard
+    random.Random(0).shuffle(names)              # same order in every shard; avoids 5000 names of one genus
     raw_names = names[:NUM_NAMES]
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -128,7 +128,6 @@ def run_dataset_pipeline(shard=0, n_shards=1):
                 os.remove(final_image_path)
                 continue
 
-            # filler text goes under the name; this is where filler_text.py is called
             extra, size = add_filler_text(final_image_path, lg.BACKGROUND_COLOR[::-1])
             items = words + extra
             for it in items:
@@ -145,7 +144,7 @@ def run_dataset_pipeline(shard=0, n_shards=1):
                 "image_file": image_name,
                 "image_size": list(size),
                 "ground_truth": name,
-                "words": words,              # the beetle name: box + poly per word (what camera.py reads)
+                "words": words,              # the beetle name, one box+poly per word (what camera.py reads)
                 "extra_words": extra,        # lorem ipsum filler, same format
                 "id_mask": f"ids/{ids_name}",
                 "syllables": syllables,

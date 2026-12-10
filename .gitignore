@@ -9,3 +9,13 @@ CatalogueOfLife/col_coldp.zip
 CatalogueOfLife/*.part
 CatalogueOfLife/c0d033b6-1612-448b-ac4c-b8771774d0d3/
 output_labels/
+final_output_labels/
+syllables_*/
+runs/
+OCR-Honours-Project/OCRNetwork/yolo_name_dataset/images/train
+OCR-Honours-Project/OCRNetwork/yolo_name_dataset/images/val
+__pycache__/
+*.zip
+sampler.log
+DiffusionPen/iam_data_slim/
+DiffusionPen/iam_data/

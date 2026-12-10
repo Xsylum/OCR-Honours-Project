@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import os
 import sys
+import atexit
 
 GOOD_WRITERS = [21, 30, 6, 39, 36, 37, 25]
 STYLE_SEED = 0
@@ -33,9 +34,9 @@ BACKGROUND_COLOR = (245, 245, 240)   # BGR
 INK_COLOR = (25, 25, 25)             # BGR
 # --- pick the best of several tries per syllable (DiffusionPen draws some syllables wrongly, e.g. t -> l, x -> k)
 VERIFY_WITH_OCR = True          # generate several candidates and keep the one a handwriting-OCR model reads best
-CANDIDATES_PER_SYLLABLE = 6     # max tries per syllable (stops early on an exact match). 1 = no retries
+CANDIDATES_PER_SYLLABLE = 8     # max tries per syllable (stops early on an exact match). 1 = no retries
 MAX_ACCEPT_DIST = 1        # edit distance allowed for strings longer than 4 letters
-KEEP_CANDIDATES = True
+KEEP_CANDIDATES = False
 MAX_NLL = 1.0
 OCR_MODEL = "microsoft/trocr-base-handwritten"   # needs: pip install transformers torch   (downloaded once)
 DEBUG_GUIDES = False            # True: also save <label>_guides.png with baseline (red), x-height line (blue), boxes
@@ -137,12 +138,60 @@ def _get_verifier():
             return tok_lp[:, 1:].sum().item()
 
     read.logp = logp
+    def read_many(paths):
+        imgs = [Image.open(p).convert("RGB") for p in paths]
+        with torch.no_grad():
+            pv = proc(images=imgs, return_tensors="pt").pixel_values.to(dev)
+            ids = model.generate(pv, max_new_tokens=24)
+        return proc.batch_decode(ids, skip_special_tokens=True)
+    read.many = read_many
 
 
     read.nll = nll
     _OCR["fn"] = read
     return read
 
+class _Sampler:
+    """One long-lived DiffusionPen process: models load once, then it answers batched requests."""
+    def __init__(self, python, script, workdir, extra_args):
+        self.cmd = [python, "-u", script, *extra_args, "--serve"]
+        self.workdir, self.p = workdir, None
+        atexit.register(self.stop)
+
+    def start(self):
+        log = open(os.path.join(self.workdir, "sampler.log"), "a")      # stderr to a file, never an unread pipe
+        self.p = subprocess.Popen(self.cmd, cwd=self.workdir, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=log, text=True, bufsize=1)
+        for line in self.p.stdout:
+            if line.startswith("@@READY@@"):
+                return
+        raise RuntimeError("DiffusionPen worker died while loading; see sampler.log")
+
+    def stop(self):
+        if self.p and self.p.poll() is None:
+            self.p.kill()
+
+    def generate(self, text, writer, n, out_dir, tag):
+        """n image paths, or [] if the worker failed/crashed (the next call restarts it)."""
+        if self.p is None or self.p.poll() is not None:
+            self.start()
+        req = {"text": text, "writer": int(writer), "n": n, "out_dir": out_dir, "tag": tag}
+        try:
+            self.p.stdin.write(json.dumps(req) + "\n")
+            self.p.stdin.flush()
+            for line in self.p.stdout:
+                if line.startswith("@@RESULT@@"):
+                    return json.loads(line[len("@@RESULT@@"):]).get("files", [])
+        except (BrokenPipeError, OSError):
+            pass
+        self.p = None
+        return []
+
+_SAMPLER = {}
+def _get_sampler(python, script, workdir, extra_args):
+    if "s" not in _SAMPLER:
+        _SAMPLER["s"] = _Sampler(python, script, workdir, extra_args)
+    return _SAMPLER["s"]
 
 def generate_handwritten_syllables(data_item,  output_folder=None, style_id=None):
     """
@@ -185,41 +234,9 @@ def generate_handwritten_syllables(data_item,  output_folder=None, style_id=None
     print(f"Triggering DiffusionPen generation for: {[s['generate'] for s in segments]}")
 
     verifier = _get_verifier() if VERIFY_WITH_OCR and CANDIDATES_PER_SYLLABLE > 1 else None
-    attempts = CANDIDATES_PER_SYLLABLE if verifier else 1
-
-    def run_once(text, dest):
-        produced = os.path.join(samples_dir, f"{text}_style_{STYLE_ID}.png")
-        if os.path.exists(produced):
-            os.remove(produced)
-        command = [
-            venv_python, script_path,
-            "--train_mode", "sampling",
-            "--sampling_mode", "single_sampling",
-            "--save_path", model_dir,
-            "--style_path", abs_style_path,
-            "--stable_dif_path", stable_dif_path,
-            f"--text={text}",
-            "--style_id", STYLE_ID,
-            "--style_seed", str(STYLE_SEED),
-        ]
-        try:
-            subprocess.run(command, cwd=diffusion_pen_dir, check=True,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        except subprocess.CalledProcessError as e:
-            error_msg = e.stderr.decode('utf-8', errors='ignore') if e.stderr else str(e)
-            print(f" DiffusionPen failed generating '{text}':\n{error_msg}")
-            return False
-        if not os.path.isfile(produced):
-            print(f" DiffusionPen finished but {produced} was not created ('{text}')")
-            return False
-        if os.path.isdir(dest):
-            shutil.rmtree(dest)
-        try:
-            os.replace(produced, dest)
-        except OSError as e:
-            print(f" Could not move {produced} to {dest}: {e}")
-            return False
-        return True
+    sampler = _get_sampler(venv_python, script_path, diffusion_pen_dir, [
+        "--train_mode", "sampling", "--save_path", model_dir, "--style_path", abs_style_path,
+        "--stable_dif_path", stable_dif_path, "--style_seed", str(STYLE_SEED)])
 
     def clean(t):
         return "".join(c for c in t if c.isalnum())
@@ -232,33 +249,30 @@ def generate_handwritten_syllables(data_item,  output_folder=None, style_id=None
 
 
         allowed = 0 if len(gen_text) <= 5 else 1
-        best_path, best_dist, best_score = None, None, None
-        for attempt in range(attempts):
-            cand = os.path.join(abs_output_folder, f"_cand_{idx}_{attempt}.png")
-            if not run_once(gen_text, cand):
+        best_path, best_dist = None, None
+        for rnd in range(2):                                   # up to 2 batches of candidates
+            files = sampler.generate(gen_text, STYLE_ID, CANDIDATES_PER_SYLLABLE, abs_output_folder, f"_cand_{idx}_{rnd}")
+            if not files:
                 continue
             if verifier is None:
-                best_path = cand
+                best_path = files[0]
+                for f in files[1:]:
+                    os.remove(f)
                 break
-            read = verifier(cand)
-            dist = _edit_distance(_norm(read), _norm(gen_text))
-            # nll_val = verifier.nll(cand, gen_text)
-            # score = (dist, nll_val)
-            nll_val = 0.0
-            score = (dist, 0.0)
-            print(f"  attempt {attempt} for '{gen_text}' -> {read!r} (dist {dist}, nll {nll_val:.2f})")
-            if KEEP_CANDIDATES:
-                rej = os.path.join(abs_output_folder, "rejects")
-                os.makedirs(rej, exist_ok=True)
-                safe = "".join(c for c in read if c.isalnum()) or "blank"
-                shutil.copy(cand, os.path.join(rej, f"w{STYLE_ID}_{gen_text}_{attempt}_dist{dist}_nll{nll_val:.2f}_read-{safe}.png"))
-            if best_score is None or score < best_score:
-                if best_path:
-                    os.remove(best_path)
-                best_path, best_dist, best_score = cand, dist, score
-            else:
-                os.remove(cand)
-            if dist == 0 or (best_dist <= allowed and attempt >= 2):
+            for f, read in zip(files, verifier.many(files)):
+                dist = _edit_distance(_norm(read), _norm(gen_text))
+                if KEEP_CANDIDATES:
+                    rej = os.path.join(abs_output_folder, "rejects")
+                    os.makedirs(rej, exist_ok=True)
+                    safe = "".join(c for c in read if c.isalnum()) or "blank"
+                    shutil.copy(f, os.path.join(rej, f"w{STYLE_ID}_{gen_text}_{os.path.basename(f)[:-4]}_dist{dist}_read-{safe}.png"))
+                if best_dist is None or dist < best_dist:
+                    if best_path:
+                        os.remove(best_path)
+                    best_path, best_dist = f, dist
+                else:
+                    os.remove(f)
+            if best_dist is not None and best_dist <= allowed:
                 break
 
         if best_path is None:
